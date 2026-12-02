@@ -1046,35 +1046,163 @@ mod tests {
     }
 
     #[cfg(feature = "print_layout")]
-    #[test]
-    fn print_circuit() {
+    fn render_layout<PC>(
+        name: &str,
+        title: &str,
+        table: PoseidonHashTable<Fr>,
+        view_rows: usize,
+        view_cols: Option<std::ops::Range<usize>>,
+        with_equality: bool,
+    )
+    where
+        PC: PermuteChip<Fr, <Fr as Hashable>::SpecType, 3, 2>,
+        PC::Config: Sync,
+    {
         use plotters::prelude::*;
 
-        let root = BitMapBackend::new("layouts/hash-layout.png", (1024, 768)).into_drawing_area();
+        std::fs::create_dir_all("layouts").unwrap();
+        let path = format!("layouts/{name}.png");
+        let root = BitMapBackend::new(&path, (2400, 1300)).into_drawing_area();
         root.fill(&WHITE).unwrap();
-        let root = root
-            .titled("Hash circuit Layout", ("sans-serif", 60))
-            .unwrap();
+        let root = root.titled(title, ("sans-serif", 40)).unwrap();
+
+        let circuit = TestCircuit::<PC>::new(table);
+        let mut layout = halo2_proofs::dev::CircuitLayout::default()
+            .show_equality_constraints(with_equality)
+            .mark_equality_cells(with_equality)
+            .view_height(0..view_rows);
+        if let Some(cols) = view_cols {
+            layout = layout.view_width(cols);
+        }
+        layout.render(8, &circuit, &root).unwrap();
+    }
+
+    #[cfg(feature = "print_layout")]
+    #[test]
+    fn print_cs_stats() {
+        fn stats<PC>()
+        where
+            PC: PermuteChip<Fr, <Fr as Hashable>::SpecType, 3, 2>,
+            PC::Config: Sync,
+        {
+            let mut cs = ConstraintSystem::<Fr>::default();
+            let _ = TestCircuit::<PC>::configure(&mut cs);
+            println!(
+                "advice={} fixed={} instance={} selectors={}",
+                cs.num_advice_columns(),
+                cs.num_fixed_columns(),
+                cs.num_instance_columns(),
+                cs.num_selectors()
+            );
+        }
+
+        print!("septidon: ");
+        stats::<SeptidonChip>();
+        print!("pow5: ");
+        stats::<Pow5Chip<Fr, 3, 2>>();
+    }
+
+    #[cfg(feature = "print_layout")]
+    #[test]
+    fn proof_size_report() {
+        use rand::SeedableRng;
+        use rand_xorshift::XorShiftRng;
+
+        fn measure<PC>(label: &str, k: u32, table: &PoseidonHashTable<Fr>)
+        where
+            PC: PermuteChip<Fr, <Fr as Hashable>::SpecType, 3, 2>,
+            PC::Config: Sync,
+        {
+            let mut rng = XorShiftRng::from_seed([
+                0x59, 0x62, 0xbe, 0x5d, 0x76, 0x3d, 0x31, 0x8d, 0x17, 0xdb, 0x37, 0x32, 0x54,
+                0x06, 0xbc, 0xe5,
+            ]);
+            let params = ParamsKZG::<Bn256>::setup(k, &mut rng);
+            let circuit = TestCircuit::<PC>::new(table.clone());
+            let vk = keygen_vk(&params, &circuit).expect("keygen_vk");
+            let pk = keygen_pk(&params, vk, &circuit).expect("keygen_pk");
+            let mut transcript = Blake2bWrite::<_, G1Affine, Challenge255<_>>::init(vec![]);
+            create_proof::<
+                KZGCommitmentScheme<Bn256>,
+                ProverSHPLONK<Bn256>,
+                Challenge255<G1Affine>,
+                XorShiftRng,
+                Blake2bWrite<Vec<u8>, G1Affine, Challenge255<G1Affine>>,
+                TestCircuit<PC>,
+            >(
+                &params,
+                &pk,
+                &[circuit],
+                &[vec![]],
+                rng,
+                &mut transcript,
+            )
+            .expect("create_proof");
+            let proof = transcript.finalize();
+            println!("{label:<9} k={k:<2} proof = {} bytes", proof.len());
+        }
 
         let message1 = [
             Fr::from_str_vartime("1").unwrap(),
             Fr::from_str_vartime("2").unwrap(),
         ];
-
         let message2 = [
             Fr::from_str_vartime("2").unwrap(),
             Fr::from_str_vartime("3").unwrap(),
         ];
-
-        let k = 8;
-        let circuit = PoseidonHashTable {
+        let table = PoseidonHashTable {
             inputs: vec![message1, message2],
             ..Default::default()
         };
-        halo2_proofs::dev::CircuitLayout::default()
-            .show_equality_constraints(true)
-            .render(k, &circuit, &root)
-            .unwrap();
+
+        for k in [8, 12] {
+            measure::<SeptidonChip>("septidon", k, &table);
+        }
+        for k in [8, 12] {
+            measure::<Pow5Chip<Fr, 3, 2>>("pow5", k, &table);
+        }
+    }
+
+    #[cfg(feature = "print_layout")]
+    #[test]
+    fn print_circuit() {
+        let message1 = [
+            Fr::from_str_vartime("1").unwrap(),
+            Fr::from_str_vartime("2").unwrap(),
+        ];
+        let message2 = [
+            Fr::from_str_vartime("2").unwrap(),
+            Fr::from_str_vartime("3").unwrap(),
+        ];
+        let table = PoseidonHashTable {
+            inputs: vec![message1, message2],
+            ..Default::default()
+        };
+
+        render_layout::<SeptidonChip>(
+            "hash-layout-septidon",
+            "Poseidon Hash Circuit Layout (septidon, 8 rows/permutation)",
+            table.clone(),
+            33,
+            None,
+            false,
+        );
+        render_layout::<Pow5Chip<Fr, 3, 2>>(
+            "hash-layout-pow5",
+            "Poseidon Hash Circuit Layout (pow5, 38 rows/permutation)",
+            table.clone(),
+            152,
+            None,
+            false,
+        );
+        render_layout::<SeptidonChip>(
+            "hash-layout-septidon-equality",
+            "Poseidon Hash Circuit Layout (septidon, copy constraints in red)",
+            table,
+            33,
+            Some(0..27),
+            true,
+        );
     }
 
     #[test]

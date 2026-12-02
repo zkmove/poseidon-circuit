@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use ff::{Field, FromUniformBytes};
 use halo2_proofs::{
     circuit::{AssignedCell, Chip, Layouter},
-    plonk::{ConstraintSystem, ErrorFront as Error},
+    plonk::{Advice, Column, ConstraintSystem, ErrorFront as Error},
 };
 
 use poseidon_base::primitives::{
@@ -335,5 +335,179 @@ impl<
         self.sponge
             .finish_absorbing(layouter.namespace(|| "finish absorbing"))?
             .squeeze(layouter.namespace(|| "squeeze"))
+    }
+}
+
+/// Poseidon hash of two field elements, with a caller-constrained capacity.
+///
+/// For an iden3-style 2-to-1 hash the sponge state is
+/// `[capacity, a, b]`, and the digest is the first state word after one
+/// permutation. `capacity` is the domain separator (`0` for MPT / plain
+/// `Poseidon(a, b)`).
+///
+/// This gadget adds **no columns and no gates** of its own: it copies the
+/// three state cells into the permutation chip (the same way `SpongeChip`
+/// does) and returns the digest cell. The caller is responsible for
+/// constraining `capacity` (e.g. to an instance or a constant); otherwise a
+/// prover could choose an arbitrary domain.
+///
+/// The chip can be any [`PermuteChip`], e.g.
+/// `Pow5Chip<Fr, 3, 2>` or `SeptidonChip`.
+pub fn hash2_with_capacity<F, S, PC>(
+    chip: &PC,
+    layouter: &mut impl Layouter<F>,
+    capacity: AssignedCell<F, F>,
+    a: AssignedCell<F, F>,
+    b: AssignedCell<F, F>,
+) -> Result<AssignedCell<F, F>, Error>
+where
+    F: FromUniformBytes<64> + Ord,
+    S: Spec<F, 3, 2>,
+    PC: PermuteChip<F, S, 3, 2>,
+{
+    let state: State<PC::Word, 3> = [capacity.into(), a.into(), b.into()];
+    let out = chip.permute(layouter, &state)?;
+    Ok(out[0].clone().into())
+}
+
+/// Convenience wrapper over [`hash2_with_capacity`] that binds the capacity
+/// cell to `domain` as a circuit constant.
+///
+/// The circuit must have a constants column, created in `configure` with:
+///
+/// ```ignore
+/// let constants = meta.fixed_column();
+/// meta.enable_constant(constants);
+/// ```
+///
+/// `scratch` is any advice column with a free row: the capacity cell is
+/// allocated there (one extra cell, no new advice column). The only
+/// circuit-level cost is the constants fixed column added in `configure`.
+/// The `scratch` column must have equality enabled (`meta.enable_equality`).
+///
+/// For a variable-length/multi-block sponge use `SpongeChip` instead.
+pub fn hash2<F, S, PC>(
+    chip: &PC,
+    layouter: &mut impl Layouter<F>,
+    scratch: Column<Advice>,
+    a: AssignedCell<F, F>,
+    b: AssignedCell<F, F>,
+    domain: F,
+) -> Result<AssignedCell<F, F>, Error>
+where
+    F: FromUniformBytes<64> + Ord,
+    S: Spec<F, 3, 2>,
+    PC: PermuteChip<F, S, 3, 2>,
+{
+    let capacity = layouter.assign_region(
+        || "poseidon capacity",
+        |mut region| region.assign_advice_from_constant(|| "capacity", scratch, 0, domain),
+    )?;
+    hash2_with_capacity(chip, layouter, capacity, a, b)
+}
+
+#[cfg(test)]
+mod gadget_tests {
+    use super::*;
+    use crate::{Bn256Fr as Fr, Hashable};
+    use halo2_proofs::circuit::{SimpleFloorPlanner, Value};
+    use halo2_proofs::dev::MockProver;
+    use halo2_proofs::plonk::{Circuit, Instance};
+    use std::marker::PhantomData;
+
+    type Spec = <Fr as Hashable>::SpecType;
+
+    #[derive(Clone)]
+    struct Hash2Circuit<PC> {
+        a: Value<Fr>,
+        b: Value<Fr>,
+        domain: Fr,
+        _marker: PhantomData<PC>,
+    }
+
+    impl<PC> Hash2Circuit<PC> {
+        fn new(a: Value<Fr>, b: Value<Fr>, domain: Fr) -> Self {
+            Self {
+                a,
+                b,
+                domain,
+                _marker: PhantomData,
+            }
+        }
+    }
+
+    impl<PC> Circuit<Fr> for Hash2Circuit<PC>
+    where
+        PC: PermuteChip<Fr, Spec, 3, 2>,
+        PC::Config: Sync,
+    {
+        type Config = (PC::Config, Column<Advice>, Column<Instance>);
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self::new(Value::unknown(), Value::unknown(), self.domain)
+        }
+
+        fn configure(meta: &mut ConstraintSystem<Fr>) -> Self::Config {
+            let chip = PC::configure(meta);
+            let io = meta.advice_column();
+            let instance = meta.instance_column();
+            meta.enable_equality(io);
+            meta.enable_equality(instance);
+            let constants = meta.fixed_column();
+            meta.enable_constant(constants);
+            (chip, io, instance)
+        }
+
+        fn synthesize(
+            &self,
+            (chip_config, io, instance): Self::Config,
+            mut layouter: impl Layouter<Fr>,
+        ) -> Result<(), Error> {
+            let chip = PC::construct(chip_config);
+
+            let (a, b) = layouter.assign_region(
+                || "io",
+                |mut region| {
+                    let a = region.assign_advice(|| "a", io, 0, || self.a)?;
+                    let b = region.assign_advice(|| "b", io, 1, || self.b)?;
+                    Ok((a, b))
+                },
+            )?;
+
+            let digest =
+                hash2::<Fr, Spec, PC>(&chip, &mut layouter, io, a.clone(), b.clone(), self.domain)?;
+
+            layouter.constrain_instance(a.cell(), instance, 0)?;
+            layouter.constrain_instance(b.cell(), instance, 1)?;
+            layouter.constrain_instance(digest.cell(), instance, 2)?;
+            Ok(())
+        }
+    }
+
+    fn check<PC>()
+    where
+        PC: PermuteChip<Fr, Spec, 3, 2>,
+        PC::Config: Sync,
+    {
+        let a = Fr::from(1u64);
+        let b = Fr::from(2u64);
+
+        for domain in [Fr::zero(), Fr::from(42u64)] {
+            let expected = Fr::hash_with_domain([a, b], domain);
+            let circuit = Hash2Circuit::<PC>::new(Value::known(a), Value::known(b), domain);
+            let prover = MockProver::run(6, &circuit, vec![vec![a, b, expected]]).unwrap();
+            assert_eq!(prover.verify(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn hash2_matches_native_hash_pow5() {
+        check::<Pow5Chip<Fr, 3, 2>>();
+    }
+
+    #[test]
+    fn hash2_matches_native_hash_septidon() {
+        check::<SeptidonChip>();
     }
 }

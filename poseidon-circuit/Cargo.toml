@@ -11,13 +11,18 @@ log.workspace = true
 poseidon-base = { path = "../poseidon-base" }
 rand_xorshift.workspace = true
 rand.workspace = true
+plotters = { version = "0.3", default-features = false, features = [
+    "bitmap_backend",
+    "bitmap_encoder",
+    "ttf"
+], optional = true }
 
 [features]
 default = ["short"]
 # Use an implementation using fewer rows (8) per permutation.
 short = ["poseidon-base/short"]
 # printout the layout of circuits for demo and some unittests
-print_layout = ["halo2_proofs/dev-graph"]
+print_layout = ["halo2_proofs/dev-graph", "dep:plotters"]
 legacy = []
 # "halo2_proofs/parallel_syn" is turned on by default for compilation
 # "parallel_syn" can be turned on/off via `zkevm-circuits`

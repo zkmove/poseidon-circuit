@@ -11,6 +11,7 @@ pub mod poseidon;
 
 pub use halo2_proofs::halo2curves::bn256::Fr as Bn256Fr;
 pub use hash::{Hashable, HASHABLE_DOMAIN_SPEC};
+pub use poseidon::{hash2, hash2_with_capacity};
 
 /// a default step can be compatible with codehash circuit
 pub const DEFAULT_STEP: usize = 62;
